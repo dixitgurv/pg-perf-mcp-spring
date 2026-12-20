@@ -215,4 +215,61 @@ class PlanAnalyzerTest {
         assertThat(FilterColumns.in("(created_at >= '2024-01-01'::date)")).containsExactly("created_at");
         assertThat(FilterColumns.in(null)).isEmpty();
     }
+
+    @Test
+    void staleIndexOnlyScanReportsVisibilityMapProblem() {
+        PlanReport report = analyze("""
+                {"Node Type": "Index Only Scan", "Relation Name": "orders", "Index Name": "orders_status_idx",
+                 "Plan Rows": 1000, "Actual Rows": 1000, "Actual Loops": 1, "Heap Fetches": 300,
+                 "Actual Total Time": 10}
+                """);
+
+        assertThat(report.findings()).singleElement().satisfies(f -> {
+            assertThat(f.rule()).isEqualTo("index_only_scan_heap_fetches");
+            assertThat(f.suggestion()).contains("VACUUM orders");
+        });
+    }
+
+    @Test
+    void indexOnlyScanWithFewHeapFetchesIsIgnored() {
+        PlanReport report = analyze("""
+                {"Node Type": "Index Only Scan", "Relation Name": "orders", "Actual Rows": 1000,
+                 "Plan Rows": 1000, "Actual Loops": 1, "Heap Fetches": 199, "Actual Total Time": 10}
+                """);
+
+        assertThat(rules(report)).doesNotContain("index_only_scan_heap_fetches");
+    }
+
+    @Test
+    void coldCacheIsReportedAtRootOnly() {
+        PlanReport report = analyze("""
+                {"Node Type": "Seq Scan", "Relation Name": "orders",
+                 "Actual Rows": 100, "Actual Loops": 1, "Actual Total Time": 10,
+                 "Shared Read Blocks": 2000, "Shared Hit Blocks": 1000,
+                 "Plans": [
+                   {"Node Type": "Index Scan", "Relation Name": "orders", "Actual Rows": 100,
+                    "Actual Loops": 1, "Actual Total Time": 5,
+                    "Shared Read Blocks": 2000, "Shared Hit Blocks": 100}
+                 ]}
+                """);
+
+        assertThat(report.findings()).singleElement().satisfies(f ->
+                assertThat(f.rule()).isEqualTo("cold_cache_reads"));
+    }
+
+    @Test
+    void nestedLoopIndexLookupIsNotRepeatedFullScan() {
+        PlanReport report = analyze("""
+                {"Node Type": "Nested Loop", "Actual Rows": 5, "Plan Rows": 5, "Actual Loops": 1,
+                 "Actual Total Time": 100,
+                 "Plans": [
+                   {"Node Type": "Seq Scan", "Relation Name": "customers", "Actual Rows": 5,
+                    "Plan Rows": 5, "Actual Loops": 1, "Actual Total Time": 2},
+                   {"Node Type": "Index Scan", "Relation Name": "orders", "Actual Loops": 5,
+                    "Actual Rows": 1, "Plan Rows": 1, "Actual Total Time": 1}
+                 ]}
+                """);
+
+        assertThat(rules(report)).doesNotContain("nested_loop_repeated_scan");
+    }
 }
